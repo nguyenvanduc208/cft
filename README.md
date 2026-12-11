@@ -39,6 +39,8 @@ Your domain must already be on Cloudflare (its nameservers point to Cloudflare).
 | --- | --- |
 | `cft login [--client-id id]` | Sign in with Cloudflare in the browser (OAuth + PKCE) |
 | `cft init [--domain d] [--name n]` | Create (or reuse) this machine's tunnel; set the default domain |
+| `cft domains` | List the account's domains; `*` marks the default |
+| `cft domain [name]` | Change the default domain (shows a menu without a name) |
 | `cft add <name> <port\|url> [--force]` | Publish a local service. `--force` replaces an existing DNS record |
 | `cft edit <name> <port\|url>` | Point a route somewhere else |
 | `cft rm <name> [--keep-dns]` | Remove a route and its DNS record |

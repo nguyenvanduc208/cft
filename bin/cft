@@ -703,6 +703,32 @@ const commands = {
     log(`Next: ${c.cyan('cft add <name> <port>')}, e.g. ${c.cyan('cft add api 3000')}`);
   },
 
+  /** Lists the account's active domains; the default one is marked. */
+  async domains() {
+    const config = loadConfig();
+    if (!config.accountId) throw new CftError('Not signed in.', 'Run: cft login');
+    const zoneList = await zones(config);
+    if (zoneList.length === 0) return log(c.dim('No active domains in this account.'));
+    for (const zone of zoneList) {
+      log(zone.name === config.domain ? `${c.green('*')} ${c.bold(zone.name)} ${c.dim('(default)')}` : `  ${zone.name}`);
+    }
+  },
+
+  /** Shows or changes the default domain used for short names like "api". */
+  async domain({ positional }) {
+    const config = loadConfig();
+    if (!positional[0]) {
+      if (!config.accountId) throw new CftError('Not signed in.', 'Run: cft login');
+      const zoneList = await zones(config);
+      if (zoneList.length === 0) throw new CftError('No active domains in this account.');
+      config.domain = (await pick('Default domain?', zoneList, (z) => (z.name === config.domain ? `${z.name} (current)` : z.name))).name;
+    } else {
+      config.domain = zoneFor(positional[0].toLowerCase(), await zones(config)).name;
+    }
+    saveConfig(config);
+    ok(`Default domain: ${c.bold(config.domain)} (existing routes are unchanged)`);
+  },
+
   async add({ positional, flags }) {
     const [name, target] = positional;
     if (!name || !target) throw new CftError('Usage: cft add <name> <port|url> [--force]');
@@ -886,6 +912,10 @@ ${c.bold('Get started')}
   cft login                   Sign in with Cloudflare in your browser
   cft init [--domain d]       Create this machine's tunnel and pick the default domain
   cft add <name> <port|url>   Publish a local service: cft add api 3000 → https://api.<domain>
+
+${c.bold('Domains')}
+  cft domains                 List your Cloudflare domains (* = default)
+  cft domain [name]           Change the default domain (menu if no name)
 
 ${c.bold('Manage routes')}
   cft ls                      List routes and whether the local service is up

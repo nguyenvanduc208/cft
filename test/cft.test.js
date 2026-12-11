@@ -238,6 +238,17 @@ test('init creates a remotely managed tunnel and saves its token', async () => {
   assert.equal(fake.state.tunnels.length, 1);
 });
 
+test('domains lists the account domains and domain switches the default', async () => {
+  const list = await run(['domains']);
+  assert.equal(list.code, 0, list.stderr);
+  assert.match(list.stdout, /\* example\.com \(default\)/);
+  assert.match(list.stdout, /other\.dev/);
+  assert.equal((await run(['domain', 'other.dev'])).code, 0);
+  assert.equal(readConfig().domain, 'other.dev');
+  assert.match((await run(['domain', 'nope.org'])).stderr, /not in any active zone/);
+  assert.equal((await run(['domain', 'example.com'])).code, 0);
+});
+
 test('add publishes a port on the default domain', async () => {
   const result = await run(['add', 'api', '3000']);
   assert.equal(result.code, 0, result.stderr);
