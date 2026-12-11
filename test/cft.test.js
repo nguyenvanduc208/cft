@@ -376,12 +376,19 @@ test('sync rebuilds DNS and routes from ~/.cft', async () => {
   assert.equal(ingress()[0].hostname, 'api.example.com');
 });
 
-test('port 22 is published as SSH', async () => {
-  const result = await run(['add', 'box', '22']);
+test('add 22 --raw publishes a plain SSH tunnel', async () => {
+  const result = await run(['add', 'box', '22', '--raw']);
   assert.equal(result.code, 0, result.stderr);
   assert.ok(ingress().some((r) => r.hostname === 'box.example.com' && r.service === 'ssh://localhost:22'));
-  assert.match(result.stdout, /cft ssh-setup box/);
+  assert.match(result.stdout, /Plain SSH tunnel/);
+  assert.equal(Object.keys(fake.state.apps).length, 0);
   assert.equal((await run(['rm', 'box'])).code, 0);
+});
+
+test('add 22 runs the full SSH setup (needs Zero Trust)', async () => {
+  const result = await run(['add', 'box', '22']);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Zero Trust is not set up/);
 });
 
 test('ssh-setup asks for Zero Trust when it is not enabled', async () => {
@@ -429,6 +436,17 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
   // Same certificate authority (not a new one), principals follow the new emails.
   assert.equal(Object.values(fake.state.apps)[0].ca.public_key, fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'trusted_ca.pub'), 'utf8').trim());
   assert.equal(fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'principals', os.userInfo().username), 'utf8'), 'a\nb\n');
+});
+
+test('add <name> 22 is the same as ssh-setup once Zero Trust is on', async () => {
+  const result = await run(['add', 'box', '22']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /SSH published at box\.example\.com/);
+  const app = Object.values(fake.state.apps).find((a) => a.domain === 'box.example.com');
+  assert.equal(app.type, 'ssh');
+  assert.ok(app.ca, 'certificate authority created');
+  assert.equal((await run(['rm', 'box'])).code, 0);
+  assert.ok(!Object.values(fake.state.apps).some((a) => a.domain === 'box.example.com'));
 });
 
 test('rm also deletes the Access app and policy', async () => {

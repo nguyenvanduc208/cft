@@ -41,7 +41,7 @@ Your domain must already be on Cloudflare (its nameservers point to Cloudflare).
 | `cft init [--domain d] [--name n]` | Create (or reuse) this machine's tunnel; set the default domain |
 | `cft domains` | List the account's domains; `*` marks the default |
 | `cft domain [name]` | Change the default domain (shows a menu without a name) |
-| `cft add <name> <port\|url> [--force]` | Publish a local service. `--force` replaces an existing DNS record |
+| `cft add <name> <port\|url> [--force] [--raw]` | Publish a local service. `--force` replaces an existing DNS record. Local SSH (`22`) gets the full SSH setup; `--raw` makes a plain tunnel |
 | `cft edit <name> <port\|url>` | Point a route somewhere else |
 | `cft rm <name> [--keep-dns]` | Remove a route and its DNS record |
 | `cft ls` | List routes and whether each local service is listening |
@@ -72,6 +72,7 @@ On the machine you want to reach:
 
 ```bash
 cft ssh-setup            # → ssh.<domain>, only your email can sign in
+cft add home 22          # same thing, as home.<domain>
 ```
 
 1. It publishes `ssh://localhost:22` as `ssh.<domain>`.

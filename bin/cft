@@ -24,7 +24,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -948,10 +948,18 @@ const commands = {
     const config = loadConfig();
     const hostname = parseHostname(name, config);
     const serviceUrl = parseService(target);
+
+    // SSH to this machine gets the full setup (email sign-in, browser terminal, certificates)
+    // unless --raw asks for a plain tunnel.
+    const ssh = serviceUrl.startsWith('ssh://') ? new URL(serviceUrl) : null;
+    if (ssh && !flags.raw && ['localhost', '127.0.0.1'].includes(ssh.hostname)) {
+      return commands['ssh-setup']({ positional: [name], flags: { ...flags, port: ssh.port || '22' } });
+    }
+
     await addRoute(config, hostname, serviceUrl, { force: Boolean(flags.force) });
     ok(`${c.bold(`https://${hostname}`)} → ${serviceUrl}`);
     if ((await localPortOpen(serviceUrl)) === false) warn(`Nothing is listening on ${serviceUrl} yet.`);
-    if (serviceUrl.startsWith('ssh://')) log(`For a browser terminal and email sign-in, use: ${c.cyan(`cft ssh-setup ${name}`)}`);
+    if (ssh) log(c.dim('Plain SSH tunnel: connect with cft ssh-client / cft ssh (no browser terminal).'));
   },
 
   /**
@@ -1214,6 +1222,7 @@ ${c.bold('Get started')}
   cft login                   Sign in with Cloudflare in your browser
   cft init [--domain d]       Create this machine's tunnel and pick the default domain
   cft add <name> <port|url>   Publish a local service: cft add api 3000 → https://api.<domain>
+                              (port 22 sets up SSH like ssh-setup; --raw for a plain tunnel)
 
 ${c.bold('Domains')}
   cft domains                 List your Cloudflare domains (* = default)
