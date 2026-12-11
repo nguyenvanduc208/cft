@@ -24,7 +24,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -67,6 +67,8 @@ const OAUTH = {
 
 const SERVICE_LABEL = 'dev.cft.tunnel';
 const SSH_CONFIG = process.env.CFT_SSH_CONFIG || path.join(os.homedir(), '.ssh', 'config');
+// Where the SSH server's config lives (override for tests).
+const SSHD_DIR = process.env.CFT_SSHD_DIR || '/etc/ssh';
 const DNS_COMMENT = 'Managed by cft';
 
 // ---------------------------------------------------------------------------------------------
@@ -508,7 +510,70 @@ async function protectSsh(config, route, emails) {
   const app = route.access?.appId
     ? await api('PUT', `${base}/apps/${route.access.appId}`, appBody)
     : await api('POST', `${base}/apps`, appBody);
-  route.access = { appId: app.id, policyId: policy.id, emails };
+  route.access = { ...route.access, appId: app.id, policyId: policy.id, emails };
+}
+
+/**
+ * Cloudflare's short-lived SSH certificates: after the email sign-in, Access signs a certificate
+ * for that person, so neither a password nor a private key is needed. Returns the CA public key.
+ */
+async function ensureSshCa(config, route) {
+  const endpoint = `/accounts/${config.accountId}/access/apps/${route.access.appId}/ca`;
+  const existing = await api('GET', endpoint).catch(() => null);
+  const ca = existing?.public_key ? existing : await api('POST', endpoint);
+  route.access.caKey = ca.public_key.trim();
+  return route.access.caKey;
+}
+
+/** Certificate principal Cloudflare uses for an email: the part before the @. */
+const principalFor = (email) => email.split('@')[0];
+
+/**
+ * Makes the local SSH server trust Cloudflare's certificates for every cft SSH route, mapping
+ * the allowed emails to this computer's user. Key-based logins keep working as before. Needs
+ * sudo; the change is validated with `sshd -t` and rolled back if sshd rejects it.
+ */
+function trustCloudflareCerts(config) {
+  const user = os.userInfo().username;
+  const routes = config.routes.filter((route) => route.access?.caKey);
+  const dir = path.join(SSHD_DIR, 'cft');
+  const dropIn = path.join(SSHD_DIR, 'sshd_config.d', '200-cft.conf');
+  const files = routes.length
+    ? {
+        [path.join(dir, 'trusted_ca.pub')]: `${[...new Set(routes.map((r) => r.access.caKey))].join('\n')}\n`,
+        [path.join(dir, 'principals', user)]: `${[...new Set(routes.flatMap((r) => r.access.emails.map(principalFor)))].join('\n')}\n`,
+        [dropIn]: [
+          '# Managed by cft: trust Cloudflare Access short-lived SSH certificates.',
+          `TrustedUserCAKeys ${path.join(dir, 'trusted_ca.pub')}`,
+          `AuthorizedPrincipalsFile ${path.join(dir, 'principals', '%u')}`,
+          '',
+        ].join('\n'),
+      }
+    : {};
+
+  const q = (text) => `'${String(text).replace(/'/g, `'\\''`)}'`;
+  const write = Object.entries(files).map(
+    ([file, contents]) => `mkdir -p ${q(path.dirname(file))} && printf %s ${q(contents)} > ${q(file)} && chmod 644 ${q(file)}`,
+  );
+  const remove = routes.length ? [] : [`rm -rf ${q(dir)} ${q(dropIn)}`];
+  const validate = `if ! sshd -t; then rm -f ${q(dropIn)}; echo "sshd rejected the change; it was undone." >&2; exit 1; fi`;
+  // macOS starts sshd per connection, so new settings apply right away; Linux needs a reload.
+  const reload = process.platform === 'linux' ? '(systemctl reload ssh || systemctl reload sshd) 2>/dev/null || true' : 'true';
+  const script = ['set -e', ...write, ...remove, validate, reload].join('\n');
+
+  if (process.env.CFT_NO_SUDO) {
+    const result = spawnSync('sh', ['-c', script.replace(validate, 'true')], { encoding: 'utf8' });
+    if (result.status !== 0) throw new CftError(`Could not update the SSH server config: ${result.stderr.trim()}`);
+    return true;
+  }
+  if (!process.stdin.isTTY) {
+    warn('Run cft ssh-trust in a terminal to let this SSH server accept Cloudflare certificates (needs sudo).');
+    return false;
+  }
+  log(c.dim(`Updating the SSH server config (${dropIn}); sudo may ask for your password.`));
+  const result = spawnSync('sudo', ['sh', '-c', script], { stdio: 'inherit' });
+  if (result.status !== 0) throw new CftError('Could not update the SSH server config.', 'Run cft ssh-trust to try again.');
+  return true;
 }
 
 /** True when sshd refuses passwords (keys only). */
@@ -931,19 +996,29 @@ const commands = {
       route = await addRoute(config, hostname, serviceUrl, { force: Boolean(flags.force) });
     }
     await protectSsh(config, route, emails);
+    await ensureSshCa(config, route);
     saveConfig(config);
+    if (trustCloudflareCerts(config)) ok('This SSH server accepts Cloudflare certificates: no password or key needed after the email sign-in');
 
     ok(`SSH published at ${c.bold(hostname)} (only ${emails.join(', ')} can sign in)`);
     if (!sshPasswordsDisabled()) {
       warn('This SSH server still accepts passwords. Prefer keys only: set "PasswordAuthentication no" in /etc/ssh/sshd_config.');
     }
+    const principals = emails.map(principalFor).join(', ');
     log(`
-${c.bold('Phone or any browser')}: open ${c.cyan(`https://${hostname}`)}, sign in with the email code, then log in to SSH.
+${c.bold('Phone or any browser')}: open ${c.cyan(`https://${hostname}`)}, sign in with the email code, then
+  enter the user name ${c.bold(os.userInfo().username)} (allowed certificate names: ${principals}).
 
 ${c.bold('Another computer')}, once:
   curl -fsSL https://raw.githubusercontent.com/nguyenvanduc208/cft/main/install.sh | bash && cft ssh-client ${hostname}
 then:
   ssh ${os.userInfo().username}@${hostname}`);
+  },
+
+  /** Re-applies the SSH server's trust in Cloudflare certificates from ~/.cft (needs sudo). */
+  async 'ssh-trust'() {
+    const config = loadConfig();
+    if (trustCloudflareCerts(config)) ok('SSH server config updated.');
   },
 
   /** Configures this computer's ssh to reach hosts behind cft (no Cloudflare sign-in needed). */
@@ -995,6 +1070,7 @@ then:
     await pushIngress(config);
     saveConfig(config);
     await removeAccess(config, route);
+    if (route.access?.caKey) trustCloudflareCerts(config);
     if (!flags['keep-dns'] && (await removeDns(route.hostname, tunnel, await zones(config)))) ok(`DNS ${route.hostname} removed`);
     ok(`Removed ${route.hostname}`);
   },
@@ -1157,6 +1233,7 @@ ${c.bold('SSH')}
   cft ssh-client <host> [--all] [--remove]
                               On another computer: make plain \`ssh user@host\` work (no sign-in)
   cft ssh <user@host>         Connect once without changing ~/.ssh/config
+  cft ssh-trust               Re-apply the SSH server's trust in Cloudflare certificates (sudo)
 
 ${c.bold('Run')}
   cft up | down | restart     Start/stop the tunnel in the background (starts at login)

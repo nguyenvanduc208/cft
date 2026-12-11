@@ -132,6 +132,13 @@ function fakeCloudflare() {
       state.idps.push(idp);
       return ok(idp);
     }
+    if ((m = route.match(/^(GET|POST) \/accounts\/acc1\/access\/apps\/([\w-]+)\/ca$/))) {
+      const app = state.apps[m[2]];
+      if (!app) return fail(404, 'Not found');
+      if (m[1] === 'GET') return app.ca ? ok(app.ca) : fail(404, 'No CA');
+      app.ca = { id: crypto.randomUUID(), public_key: `ecdsa-sha2-nistp256 AAAA${m[2]} open-ssh-ca@cloudflareaccess.org` };
+      return ok(app.ca);
+    }
     if ((m = route.match(/^(POST|PUT|DELETE) \/accounts\/acc1\/access\/(policies|apps)(?:\/([\w-]+))?$/))) {
       const store = state[m[2]];
       if (m[1] === 'POST') {
@@ -144,7 +151,7 @@ function fakeCloudflare() {
         delete store[m[3]];
         return ok({ id: m[3] });
       }
-      store[m[3]] = { id: m[3], ...body };
+      store[m[3]] = { ...store[m[3]], ...body, id: m[3] };
       return ok(store[m[3]]);
     }
     return fail(404, `Not faked: ${route}`);
@@ -187,6 +194,8 @@ before(async () => {
     CFT_NO_SERVICE: '1',
     CFT_CLOUDFLARED: '/usr/local/bin/cloudflared-fake',
     CFT_SSH_CONFIG: path.join(home, 'ssh_config'),
+    CFT_SSHD_DIR: path.join(home, 'sshd'),
+    CFT_NO_SUDO: '1',
     CFT_CLIENT_ID: 'test-client',
     CFT_CALLBACK_PORT: String(20000 + Math.floor(Math.random() * 20000)),
     CFT_API_BASE: `${base}/client/v4`,
@@ -398,6 +407,15 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
   assert.match(result.stdout, /https:\/\/ssh\.example\.com/);
   assert.match(result.stdout, /cft ssh-client ssh\.example\.com/);
 
+  // The SSH server trusts the app's certificate authority and maps the email to this user.
+  const sshd = env.CFT_SSHD_DIR;
+  const user = os.userInfo().username;
+  assert.equal(fs.readFileSync(path.join(sshd, 'cft', 'trusted_ca.pub'), 'utf8'), `${app.ca.public_key}\n`);
+  assert.equal(fs.readFileSync(path.join(sshd, 'cft', 'principals', user), 'utf8'), 'me\n');
+  const dropIn = fs.readFileSync(path.join(sshd, 'sshd_config.d', '200-cft.conf'), 'utf8');
+  assert.match(dropIn, new RegExp(`TrustedUserCAKeys ${path.join(sshd, 'cft', 'trusted_ca.pub')}`));
+  assert.match(dropIn, new RegExp(`AuthorizedPrincipalsFile ${path.join(sshd, 'cft', 'principals', '%u')}`));
+
   // Running it again with other emails updates the same app and policy.
   const again = await run(['ssh-setup', '--email', 'a@x.com,B@y.com']);
   assert.equal(again.code, 0, again.stderr);
@@ -408,6 +426,9 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
     { email: { email: 'a@x.com' } },
     { email: { email: 'b@y.com' } },
   ]);
+  // Same certificate authority (not a new one), principals follow the new emails.
+  assert.equal(Object.values(fake.state.apps)[0].ca.public_key, fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'trusted_ca.pub'), 'utf8').trim());
+  assert.equal(fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'principals', os.userInfo().username), 'utf8'), 'a\nb\n');
 });
 
 test('rm also deletes the Access app and policy', async () => {
@@ -416,6 +437,9 @@ test('rm also deletes the Access app and policy', async () => {
   assert.equal(Object.keys(fake.state.apps).length, 0);
   assert.equal(Object.keys(fake.state.policies).length, 0);
   assert.ok(!fake.state.dns.some((r) => r.name === 'ssh.example.com'));
+  // No SSH routes left: the SSH server config added by cft is gone.
+  assert.equal(fs.existsSync(path.join(env.CFT_SSHD_DIR, 'cft')), false);
+  assert.equal(fs.existsSync(path.join(env.CFT_SSHD_DIR, 'sshd_config.d', '200-cft.conf')), false);
 });
 
 test('ssh-client adds, updates and removes its block in ~/.ssh/config', async () => {

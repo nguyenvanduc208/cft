@@ -48,6 +48,7 @@ Your domain must already be on Cloudflare (its nameservers point to Cloudflare).
 | `cft ssh-setup [name] [--email a,b] [--port 22]` | Publish this machine's SSH with a browser terminal and email sign-in |
 | `cft ssh-client <host> [--all] [--remove]` | On another computer: make plain `ssh user@host` work |
 | `cft ssh <user@host> [options]` | Connect once without changing `~/.ssh/config` |
+| `cft ssh-trust` | Re-apply the SSH server's trust in Cloudflare certificates (sudo) |
 | `cft open <name>` | Open a route in the browser |
 | `cft config` | Edit `~/.cft/config.json` in `$EDITOR`, then sync |
 | `cft up` / `down` / `restart` | Start or stop the tunnel in the background (starts at login) |
@@ -92,6 +93,22 @@ Requirements on the SSH machine:
 - **Remote Login** turned on: System Settings → General → Sharing.
 - **Zero Trust** enabled once on the account, free: open https://one.dash.cloudflare.com, pick a
   team name and the Free plan.
+
+### No password or key in the browser
+
+`cft ssh-setup` also turns on Cloudflare's **short-lived SSH certificates**: after the email
+sign-in, Cloudflare signs a certificate for that person, valid for a few minutes. Your SSH server
+can keep `PasswordAuthentication no`.
+
+To trust these certificates, cft adds `/etc/ssh/sshd_config.d/200-cft.conf`, which points at two
+files:
+
+- `/etc/ssh/cft/trusted_ca.pub`: the certificate authority;
+- `/etc/ssh/cft/principals/<you>`: maps each allowed email's name (the part before `@`) to your
+  local user.
+
+This needs `sudo` once. The change is checked with `sshd -t` and undone if sshd rejects it. Normal
+key logins keep working. `cft ssh-trust` re-applies it, and removing the last SSH route removes it.
 
 Prefer SSH keys and set `PasswordAuthentication no`; `ssh-setup` warns when passwords are still
 allowed.
