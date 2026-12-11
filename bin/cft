@@ -24,7 +24,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -528,6 +528,32 @@ async function ensureSshCa(config, route) {
 /** Certificate principal Cloudflare uses for an email: the part before the @. */
 const principalFor = (email) => email.split('@')[0];
 
+/** Whether a login name resolves to an account on this computer (macOS aliases included). */
+function localUserExists(name) {
+  return spawnSync('id', ['-u', name], { stdio: 'ignore' }).status === 0;
+}
+
+/**
+ * The browser terminal always logs in as the email's name (before the @). Lists the names
+ * with no matching account here, with the command that maps them to this computer's user.
+ */
+function browserLoginHints(emails) {
+  const user = os.userInfo().username;
+  const missing = [...new Set(emails.map(principalFor))].filter((name) => name !== user && !localUserExists(name));
+  if (missing.length === 0) return;
+  warn(`The browser terminal logs in as ${missing.join(', ')} (the email name), which is not a user on this computer.`);
+  for (const name of missing) {
+    log(
+      c.dim(
+        process.platform === 'darwin'
+          ? `  Make it another name for ${user}: sudo dscl . -append /Users/${user} RecordName ${name}`
+          : `  Create that user, or allow an email whose name is ${user} (--email ${user}@…)`,
+      ),
+    );
+  }
+  log(c.dim('  From a computer, `ssh ' + user + '@<host>` works either way.'));
+}
+
 /**
  * Makes the local SSH server trust Cloudflare's certificates for every cft SSH route, mapping
  * the allowed emails to this computer's user. Key-based logins keep working as before. Needs
@@ -1013,9 +1039,10 @@ const commands = {
       warn('This SSH server still accepts passwords. Prefer keys only: set "PasswordAuthentication no" in /etc/ssh/sshd_config.');
     }
     const principals = emails.map(principalFor).join(', ');
+    browserLoginHints(emails);
     log(`
-${c.bold('Phone or any browser')}: open ${c.cyan(`https://${hostname}`)}, sign in with the email code, then
-  enter the user name ${c.bold(os.userInfo().username)} (allowed certificate names: ${principals}).
+${c.bold('Phone or any browser')}: open ${c.cyan(`https://${hostname}`)} and sign in with the email code;
+  the terminal logs in as the email name (${principals}).
 
 ${c.bold('Another computer')}, once:
   curl -fsSL https://raw.githubusercontent.com/nguyenvanduc208/cft/main/install.sh | bash && cft ssh-client ${hostname}

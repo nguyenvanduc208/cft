@@ -108,7 +108,14 @@ files:
 - `/etc/ssh/cft/principals/<you>`: maps each allowed email's name (the part before `@`) to your
   local user.
 
-This needs `sudo` once. The change is checked with `sshd -t` and undone if sshd rejects it. Normal
+**User names:** the browser terminal always logs in as the email's name (the part before `@`).
+
+- If that name is not a user on the SSH machine, `ssh-setup` warns and prints the fix.
+- On macOS, the fix makes it another name for your account:
+  `sudo dscl . -append /Users/<you> RecordName <email-name>`.
+- From a computer, `ssh <you>@host` works either way.
+
+Trusting the certificates needs `sudo` once. The change is checked with `sshd -t` and undone if sshd rejects it. Normal
 key logins keep working. `cft ssh-trust` re-applies it, and removing the last SSH route removes it.
 
 Prefer SSH keys and set `PasswordAuthentication no`; `ssh-setup` warns when passwords are still

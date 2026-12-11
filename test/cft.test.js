@@ -413,6 +413,8 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
   assert.deepEqual(policy.include, [{ email: { email: 'me@example.com' } }]);
   assert.match(result.stdout, /https:\/\/ssh\.example\.com/);
   assert.match(result.stdout, /cft ssh-client ssh\.example\.com/);
+  // "me" (from me@example.com) is not a user here, so the browser-login fix is shown.
+  assert.match(result.stdout, /logs in as me \(the email name\), which is not a user on this computer/);
 
   // The SSH server trusts the app's certificate authority and maps the email to this user.
   const sshd = env.CFT_SSHD_DIR;
