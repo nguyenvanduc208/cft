@@ -1,6 +1,6 @@
 {
   "name": "cft",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "ngrok-style tunnels on your own Cloudflare domain: cft add api 3000 → https://api.your-domain",
   "license": "MIT",
   "bin": {

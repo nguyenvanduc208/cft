@@ -196,6 +196,7 @@ before(async () => {
     CFT_SSH_CONFIG: path.join(home, 'ssh_config'),
     CFT_SSHD_DIR: path.join(home, 'sshd'),
     CFT_NO_SUDO: '1',
+    CFT_FAKE_DARWIN: '1', // exercise the macOS login-name aliases on every platform
     CFT_CLIENT_ID: 'test-client',
     CFT_CALLBACK_PORT: String(20000 + Math.floor(Math.random() * 20000)),
     CFT_API_BASE: `${base}/client/v4`,
@@ -413,8 +414,9 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
   assert.deepEqual(policy.include, [{ email: { email: 'me@example.com' } }]);
   assert.match(result.stdout, /https:\/\/ssh\.example\.com/);
   assert.match(result.stdout, /cft ssh-client ssh\.example\.com/);
-  // "me" (from me@example.com) is not a user here, so the browser-login fix is shown.
-  assert.match(result.stdout, /logs in as me \(the email name\), which is not a user on this computer/);
+  // "me" (from me@example.com) is not a user here, so it becomes another login name for this account.
+  assert.match(result.stdout, /me is now another login name for/);
+  assert.deepEqual(readConfig().sshAliases, ['me']);
 
   // The SSH server trusts the app's certificate authority and maps the email to this user.
   const sshd = env.CFT_SSHD_DIR;
@@ -438,6 +440,8 @@ test('ssh-setup publishes SSH with a browser terminal limited to your email', as
   // Same certificate authority (not a new one), principals follow the new emails.
   assert.equal(Object.values(fake.state.apps)[0].ca.public_key, fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'trusted_ca.pub'), 'utf8').trim());
   assert.equal(fs.readFileSync(path.join(env.CFT_SSHD_DIR, 'cft', 'principals', os.userInfo().username), 'utf8'), 'a\nb\n');
+  // Aliases follow the allowed emails; "me" is no longer managed.
+  assert.deepEqual(readConfig().sshAliases, ['a', 'b']);
 });
 
 test('add <name> 22 is the same as ssh-setup once Zero Trust is on', async () => {
@@ -457,6 +461,7 @@ test('rm also deletes the Access app and policy', async () => {
   assert.equal(Object.keys(fake.state.apps).length, 0);
   assert.equal(Object.keys(fake.state.policies).length, 0);
   assert.ok(!fake.state.dns.some((r) => r.name === 'ssh.example.com'));
+  assert.deepEqual(readConfig().sshAliases, []);
   // No SSH routes left: the SSH server config added by cft is gone.
   assert.equal(fs.existsSync(path.join(env.CFT_SSHD_DIR, 'cft')), false);
   assert.equal(fs.existsSync(path.join(env.CFT_SSHD_DIR, 'sshd_config.d', '200-cft.conf')), false);

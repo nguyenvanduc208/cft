@@ -110,9 +110,13 @@ files:
 
 **User names:** the browser terminal always logs in as the email's name (the part before `@`).
 
-- If that name is not a user on the SSH machine, `ssh-setup` warns and prints the fix.
-- On macOS, the fix makes it another name for your account:
-  `sudo dscl . -append /Users/<you> RecordName <email-name>`.
+- **macOS:** `ssh-setup` makes each email name another login name for your account
+  (`dscl . -append /Users/<you> RecordName <name>`) in the same sudo step, so the browser lands in
+  your account.
+  - It never touches a name that belongs to another user.
+  - It removes only the names it added (tracked in `~/.cft/config.json` as `sshAliases`) once no SSH
+    route needs them.
+- **Linux:** it warns and suggests creating that user, or allowing an email whose name matches yours.
 - From a computer, `ssh <you>@host` works either way.
 
 Trusting the certificates needs `sudo` once. The change is checked with `sshd -t` and undone if sshd rejects it. Normal

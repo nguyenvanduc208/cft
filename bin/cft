@@ -24,7 +24,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -538,6 +538,7 @@ function localUserExists(name) {
  * with no matching account here, with the command that maps them to this computer's user.
  */
 function browserLoginHints(emails) {
+  if (process.platform === 'darwin' || process.env.CFT_FAKE_DARWIN) return; // ssh-setup adds aliases
   const user = os.userInfo().username;
   const missing = [...new Set(emails.map(principalFor))].filter((name) => name !== user && !localUserExists(name));
   if (missing.length === 0) return;
@@ -562,6 +563,7 @@ function browserLoginHints(emails) {
 function trustCloudflareCerts(config) {
   const user = os.userInfo().username;
   const routes = config.routes.filter((route) => route.access?.caKey);
+  const aliases = planAliases(config, routes, user);
   const dir = path.join(SSHD_DIR, 'cft');
   const dropIn = path.join(SSHD_DIR, 'sshd_config.d', '200-cft.conf');
   const files = routes.length
@@ -585,12 +587,23 @@ function trustCloudflareCerts(config) {
   const validate = `if ! sshd -t; then rm -f ${q(dropIn)}; echo "sshd rejected the change; it was undone." >&2; exit 1; fi`;
   // macOS starts sshd per connection, so new settings apply right away; Linux needs a reload.
   const reload = process.platform === 'linux' ? '(systemctl reload ssh || systemctl reload sshd) 2>/dev/null || true' : 'true';
-  const script = ['set -e', ...write, ...remove, validate, reload].join('\n');
+  const aliasCommands = [
+    ...aliases.add.map((name) => `dscl . -append ${q(`/Users/${user}`)} RecordName ${q(name)}`),
+    ...aliases.remove.map((name) => `dscl . -delete ${q(`/Users/${user}`)} RecordName ${q(name)}`),
+  ];
+  const script = ['set -e', ...write, ...remove, validate, reload, ...aliasCommands].join('\n');
+  const done = () => {
+    config.sshAliases = aliases.managed;
+    for (const name of aliases.add) ok(`${name} is now another login name for ${user} (used by the browser terminal)`);
+    for (const name of aliases.remove) ok(`Removed the login name ${name} that cft had added`);
+    return true;
+  };
 
   if (process.env.CFT_NO_SUDO) {
-    const result = spawnSync('sh', ['-c', script.replace(validate, 'true')], { encoding: 'utf8' });
+    // Tests: write the files without sudo, never touch real accounts.
+    const result = spawnSync('sh', ['-c', ['set -e', ...write, ...remove].join('\n')], { encoding: 'utf8' });
     if (result.status !== 0) throw new CftError(`Could not update the SSH server config: ${result.stderr.trim()}`);
-    return true;
+    return done();
   }
   if (!process.stdin.isTTY) {
     warn('Run cft ssh-trust in a terminal to let this SSH server accept Cloudflare certificates (needs sudo).');
@@ -599,7 +612,37 @@ function trustCloudflareCerts(config) {
   log(c.dim(`Updating the SSH server config (${dropIn}); sudo may ask for your password.`));
   const result = spawnSync('sudo', ['sh', '-c', script], { stdio: 'inherit' });
   if (result.status !== 0) throw new CftError('Could not update the SSH server config.', 'Run cft ssh-trust to try again.');
-  return true;
+  return done();
+}
+
+/** Account id a login name resolves to, or null if there is none. */
+function uidOf(name) {
+  const result = spawnSync('id', ['-u', name], { encoding: 'utf8' });
+  return result.status === 0 ? Number(result.stdout.trim()) : null;
+}
+
+/**
+ * The browser terminal logs in as the email's name (before the @). On macOS each such name is
+ * made another login name for this account (dscl RecordName), so it lands in your account.
+ * cft remembers the aliases it added (config.sshAliases) and only ever removes those.
+ */
+function planAliases(config, routes, user) {
+  const managed = config.sshAliases ?? [];
+  if (process.platform !== 'darwin' && !process.env.CFT_FAKE_DARWIN) return { add: [], remove: [], managed };
+  const me = process.getuid();
+  const wanted = [...new Set(routes.flatMap((r) => r.access.emails.map(principalFor)))].filter((name) => name !== user);
+  const add = [];
+  for (const name of wanted) {
+    if (!/^[a-z0-9._-]{1,64}$/i.test(name)) {
+      warn(`Skipping login name "${name}": not a valid macOS account name.`);
+      continue;
+    }
+    const owner = uidOf(name);
+    if (owner === null) add.push(name);
+    else if (owner !== me) warn(`${name} is another user on this computer, so the browser terminal will log in as that user.`);
+  }
+  const remove = managed.filter((name) => !wanted.includes(name) && uidOf(name) === me);
+  return { add, remove, managed: [...new Set([...managed.filter((name) => wanted.includes(name)), ...add])] };
 }
 
 /** True when sshd refuses passwords (keys only). */
@@ -1033,6 +1076,7 @@ const commands = {
     await ensureSshCa(config, route);
     saveConfig(config);
     if (trustCloudflareCerts(config)) ok('This SSH server accepts Cloudflare certificates: no password or key needed after the email sign-in');
+    saveConfig(config);
 
     ok(`SSH published at ${c.bold(hostname)} (only ${emails.join(', ')} can sign in)`);
     if (!sshPasswordsDisabled()) {
@@ -1053,7 +1097,10 @@ then:
   /** Re-applies the SSH server's trust in Cloudflare certificates from ~/.cft (needs sudo). */
   async 'ssh-trust'() {
     const config = loadConfig();
-    if (trustCloudflareCerts(config)) ok('SSH server config updated.');
+    if (trustCloudflareCerts(config)) {
+      saveConfig(config);
+      ok('SSH server config updated.');
+    }
   },
 
   /** Configures this computer's ssh to reach hosts behind cft (no Cloudflare sign-in needed). */
@@ -1105,7 +1152,7 @@ then:
     await pushIngress(config);
     saveConfig(config);
     await removeAccess(config, route);
-    if (route.access?.caKey) trustCloudflareCerts(config);
+    if (route.access?.caKey && trustCloudflareCerts(config)) saveConfig(config);
     if (!flags['keep-dns'] && (await removeDns(route.hostname, tunnel, await zones(config)))) ok(`DNS ${route.hostname} removed`);
     ok(`Removed ${route.hostname}`);
   },
@@ -1207,8 +1254,10 @@ then:
     }
     await api('DELETE', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/connections`).catch(() => {});
     await api('DELETE', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}`);
+    const hadSsh = config.routes.some((route) => route.access?.caKey);
     delete config.tunnel;
     config.routes = [];
+    if (hadSsh) trustCloudflareCerts(config);
     saveConfig(config);
     fs.rmSync(FILES.tunnelToken, { force: true });
     ok(`Deleted tunnel ${tunnel.name}.`);
