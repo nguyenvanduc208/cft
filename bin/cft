@@ -24,7 +24,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -58,10 +58,15 @@ const OAUTH = {
     'dns.write',
     'argotunnel.read',
     'argotunnel.write',
+    'access.read', // Access apps and policies (browser SSH, email sign-in)
+    'access.write',
+    'access-acct.read', // Zero Trust organization and sign-in methods
+    'access-acct.write',
   ],
 };
 
 const SERVICE_LABEL = 'dev.cft.tunnel';
+const SSH_CONFIG = process.env.CFT_SSH_CONFIG || path.join(os.homedir(), '.ssh', 'config');
 const DNS_COMMENT = 'Managed by cft';
 
 // ---------------------------------------------------------------------------------------------
@@ -424,11 +429,151 @@ async function pushIngress(config) {
   });
 }
 
+/** Adds a route: DNS record, tunnel ingress, saved config; starts the tunnel if needed. */
+async function addRoute(config, hostname, serviceUrl, { force = false } = {}) {
+  const tunnel = requireTunnel(config);
+  if (config.routes.some((r) => r.hostname === hostname)) {
+    throw new CftError(`${hostname} already exists.`, `Change it with: cft edit ${hostname} <port|url>`);
+  }
+  const dns = await ensureDns(hostname, tunnel, await zones(config), { force });
+  const route = { hostname, service: serviceUrl };
+  config.routes.push(route);
+  await pushIngress(config);
+  saveConfig(config);
+  if (dns === 'created') ok(`DNS ${hostname} → tunnel`);
+  if (service && !service.running()) await startService(config);
+  return route;
+}
+
+/** Deletes the Access app and policy cft created for a route, if any. */
+async function removeAccess(config, route) {
+  if (!route.access) return;
+  const base = `/accounts/${config.accountId}/access`;
+  for (const [kind, id] of [['apps', route.access.appId], ['policies', route.access.policyId]]) {
+    if (id) await api('DELETE', `${base}/${kind}/${id}`).catch((error) => warn(`Could not delete Access ${kind} ${id}: ${error.message}`));
+  }
+  ok(`Access protection for ${route.hostname} removed`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SSH: browser terminal and email sign-in (Cloudflare Access), client config
+// ---------------------------------------------------------------------------------------------
+
+/** Zero Trust must be enabled once in the dashboard; this only checks. */
+async function requireZeroTrust(config) {
+  try {
+    const org = await api('GET', `/accounts/${config.accountId}/access/organizations`);
+    if (org?.auth_domain) return org;
+  } catch (error) {
+    if (/permission|403/i.test(error.message)) throw error;
+  }
+  throw new CftError(
+    'Cloudflare Zero Trust is not set up for this account (needed for browser SSH and email sign-in).',
+    'Open https://one.dash.cloudflare.com, pick a team name and the Free plan, then run cft ssh-setup again.',
+  );
+}
+
+/** Makes sure visitors can sign in with a one-time code sent to their email. */
+async function ensureOneTimePin(config) {
+  const providers = await apiList(`/accounts/${config.accountId}/access/identity_providers`);
+  if (providers.some((idp) => idp.type === 'onetimepin')) return;
+  await api('POST', `/accounts/${config.accountId}/access/identity_providers`, {
+    name: 'One-time PIN',
+    type: 'onetimepin',
+    config: {},
+  });
+  ok('Enabled sign-in with a one-time code sent by email');
+}
+
+/** Creates or updates the Access policy and browser-SSH app that protect a route. */
+async function protectSsh(config, route, emails) {
+  const base = `/accounts/${config.accountId}/access`;
+  const policyBody = {
+    name: `cft ${route.hostname}`,
+    decision: 'allow',
+    include: emails.map((email) => ({ email: { email } })),
+  };
+  const policy = route.access?.policyId
+    ? await api('PUT', `${base}/policies/${route.access.policyId}`, policyBody)
+    : await api('POST', `${base}/policies`, policyBody);
+
+  // Type "ssh" is a self-hosted app with the browser-rendered SSH terminal.
+  const appBody = {
+    name: route.hostname,
+    type: 'ssh',
+    domain: route.hostname,
+    session_duration: '24h',
+    policies: [{ id: policy.id, precedence: 1 }],
+  };
+  const app = route.access?.appId
+    ? await api('PUT', `${base}/apps/${route.access.appId}`, appBody)
+    : await api('POST', `${base}/apps`, appBody);
+  route.access = { appId: app.id, policyId: policy.id, emails };
+}
+
+/** True when sshd refuses passwords (keys only). */
+function sshPasswordsDisabled() {
+  const files = ['/etc/ssh/sshd_config'];
+  try {
+    files.push(...fs.readdirSync('/etc/ssh/sshd_config.d').map((name) => path.join('/etc/ssh/sshd_config.d', name)));
+  } catch {}
+  return files.some((file) => {
+    try {
+      return /^\s*PasswordAuthentication\s+no\b/im.test(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return false;
+    }
+  });
+}
+
+const sshMarker = (host) => [`# BEGIN cft ${host}`, `# END cft ${host}`];
+
+/** Adds or removes a marked Host block in ~/.ssh/config. Other content is left untouched. */
+function writeSshConfig(host, block) {
+  const [begin, end] = sshMarker(host);
+  const current = fs.existsSync(SSH_CONFIG) ? fs.readFileSync(SSH_CONFIG, 'utf8') : '';
+  // The block and the blank lines after it, which cft added as a separator.
+  const pattern = new RegExp(`${escapeRegExp(begin)}\\n[\\s\\S]*?${escapeRegExp(end)}\\n*`, 'g');
+  const without = current.replace(pattern, '');
+  // First match wins in ssh_config, so cft's block goes first.
+  const next = block ? `${begin}\n${block}\n${end}\n${without ? `\n${without}` : ''}` : without;
+  fs.mkdirSync(path.dirname(SSH_CONFIG), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(SSH_CONFIG, next, { mode: 0o600 });
+  return current !== next;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * --all pattern for every name under a domain: ssh.example.com, example.com and *.example.com
+ * all become *.example.com.
+ */
+function wildcardFor(host) {
+  const labels = host.toLowerCase().replace(/^\*\./, '').split('.');
+  return `*.${(labels.length > 2 ? labels.slice(1) : labels).join('.')}`;
+}
+
+/** cloudflared for SSH clients; installs it with Homebrew when possible. */
+function ensureCloudflared() {
+  try {
+    return cloudflaredPath();
+  } catch (error) {
+    const hasBrew = spawnSync('sh', ['-c', 'command -v brew'], { encoding: 'utf8' }).stdout.trim();
+    if (!hasBrew) throw error;
+    log('Installing cloudflared with Homebrew…');
+    spawnSync('brew', ['install', 'cloudflared'], { stdio: 'inherit' });
+    return cloudflaredPath();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Running cloudflared in the background (launchd on macOS, systemd --user on Linux)
 // ---------------------------------------------------------------------------------------------
 
 function cloudflaredPath() {
+  if (process.env.CFT_CLOUDFLARED) return process.env.CFT_CLOUDFLARED;
   const found = spawnSync('sh', ['-c', 'command -v cloudflared'], { encoding: 'utf8' }).stdout.trim();
   if (!found) {
     throw new CftError(
@@ -584,8 +729,10 @@ function openInBrowser(url) {
 }
 
 /** "3000" → http://localhost:3000, "https://localhost:8443" stays as is. */
+const PORT_PROTOCOLS = { 22: 'ssh', 3389: 'rdp' };
+
 function parseService(value) {
-  if (/^\d{1,5}$/.test(value)) return `http://localhost:${value}`;
+  if (/^\d{1,5}$/.test(value)) return `${PORT_PROTOCOLS[value] || 'http'}://localhost:${value}`;
   if (/^[\w.-]+:\d{1,5}$/.test(value)) return `http://${value}`;
   if (/^(https?|tcp|ssh|rdp|unix|unix\+tls|http_status):/.test(value)) return value;
   throw new CftError(`"${value}" is not a port or service URL.`, 'Examples: 3000, 192.168.1.5:8080, https://localhost:8443');
@@ -637,7 +784,7 @@ function parseArgs(argv) {
     }
     if (arg.startsWith('--')) {
       const [key, inline] = arg.slice(2).split('=', 2);
-      const takesValue = ['client-id', 'domain', 'name'].includes(key);
+      const takesValue = ['client-id', 'domain', 'name', 'email', 'port'].includes(key);
       flags[key] = takesValue ? (inline ?? argv[++i]) : true;
     } else if (/^-[a-z]$/.test(arg)) {
       flags[{ f: 'follow', y: 'yes', h: 'help' }[arg[1]] || arg[1]] = true;
@@ -734,21 +881,97 @@ const commands = {
     const [name, target] = positional;
     if (!name || !target) throw new CftError('Usage: cft add <name> <port|url> [--force]');
     const config = loadConfig();
-    const tunnel = requireTunnel(config);
     const hostname = parseHostname(name, config);
     const serviceUrl = parseService(target);
-    if (config.routes.some((r) => r.hostname === hostname)) {
-      throw new CftError(`${hostname} already exists.`, `Change it with: cft edit ${name} ${target}`);
-    }
-
-    const dns = await ensureDns(hostname, tunnel, await zones(config), { force: Boolean(flags.force) });
-    config.routes.push({ hostname, service: serviceUrl });
-    await pushIngress(config);
-    saveConfig(config);
-    if (dns === 'created') ok(`DNS ${hostname} → tunnel`);
-    if (service && !service.running()) await startService(config);
+    await addRoute(config, hostname, serviceUrl, { force: Boolean(flags.force) });
     ok(`${c.bold(`https://${hostname}`)} → ${serviceUrl}`);
     if ((await localPortOpen(serviceUrl)) === false) warn(`Nothing is listening on ${serviceUrl} yet.`);
+    if (serviceUrl.startsWith('ssh://')) log(`For a browser terminal and email sign-in, use: ${c.cyan(`cft ssh-setup ${name}`)}`);
+  },
+
+  /**
+   * Publishes this machine's SSH server: route + browser terminal + email sign-in.
+   * Phones open https://<host> in the browser; computers use `cft ssh-client <host>` once.
+   */
+  async 'ssh-setup'({ positional, flags }) {
+    const config = loadConfig();
+    requireTunnel(config);
+    const hostname = parseHostname(positional[0] || 'ssh', config);
+    const port = Number(flags.port || 22);
+    const serviceUrl = `ssh://localhost:${port}`;
+
+    if ((await localPortOpen(serviceUrl)) === false) {
+      warn(`No SSH server is listening on port ${port}.`);
+      log(
+        c.dim(
+          process.platform === 'darwin'
+            ? '  Turn on System Settings → General → Sharing → Remote Login (or: sudo systemsetup -setremotelogin on)'
+            : '  Start it, e.g.: sudo systemctl enable --now ssh',
+        ),
+      );
+    }
+
+    let emails = String(flags.email || '')
+      .split(',')
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean);
+    if (emails.length === 0) {
+      const user = await api('GET', '/user');
+      emails = [user.email.toLowerCase()];
+    }
+
+    await requireZeroTrust(config);
+    await ensureOneTimePin(config);
+
+    let route = config.routes.find((r) => r.hostname === hostname);
+    if (route) {
+      route.service = serviceUrl;
+      await pushIngress(config);
+    } else {
+      route = await addRoute(config, hostname, serviceUrl, { force: Boolean(flags.force) });
+    }
+    await protectSsh(config, route, emails);
+    saveConfig(config);
+
+    ok(`SSH published at ${c.bold(hostname)} (only ${emails.join(', ')} can sign in)`);
+    if (!sshPasswordsDisabled()) {
+      warn('This SSH server still accepts passwords. Prefer keys only: set "PasswordAuthentication no" in /etc/ssh/sshd_config.');
+    }
+    log(`
+${c.bold('Phone or any browser')}: open ${c.cyan(`https://${hostname}`)}, sign in with the email code, then log in to SSH.
+
+${c.bold('Another computer')}, once:
+  curl -fsSL https://raw.githubusercontent.com/nguyenvanduc208/cft/main/install.sh | bash && cft ssh-client ${hostname}
+then:
+  ssh ${os.userInfo().username}@${hostname}`);
+  },
+
+  /** Configures this computer's ssh to reach hosts behind cft (no Cloudflare sign-in needed). */
+  async 'ssh-client'({ positional, flags }) {
+    const [host] = positional;
+    if (!host || !host.includes('.')) {
+      throw new CftError('Usage: cft ssh-client <host> [--all] [--remove]', 'Example: cft ssh-client ssh.example.com');
+    }
+    const pattern = flags.all ? wildcardFor(host) : host.toLowerCase();
+    if (flags.remove) {
+      writeSshConfig(pattern, null);
+      return ok(`Removed ${pattern} from ${SSH_CONFIG}`);
+    }
+    const cloudflared = ensureCloudflared();
+    writeSshConfig(pattern, `Host ${pattern}\n  ProxyCommand ${cloudflared} access ssh --hostname %h`);
+    ok(`${SSH_CONFIG}: ${pattern} now goes through Cloudflare`);
+    log(`Connect with: ${c.cyan(`ssh <user>@${pattern.startsWith('*.') ? `<name>${pattern.slice(1)}` : pattern}`)}`);
+    log(c.dim('The first connection opens your browser to sign in with your email.'));
+  },
+
+  /** One-off ssh through Cloudflare without touching ~/.ssh/config: cft ssh user@host [ssh args]. */
+  async ssh({ positional }) {
+    if (positional.length === 0) throw new CftError('Usage: cft ssh <user@host> [ssh options]');
+    const cloudflared = ensureCloudflared();
+    const child = spawn('ssh', ['-o', `ProxyCommand=${cloudflared} access ssh --hostname %h`, ...positional], {
+      stdio: 'inherit',
+    });
+    process.exitCode = await new Promise((resolve) => child.on('exit', (code) => resolve(code ?? 1)));
   },
 
   async edit({ positional }) {
@@ -771,6 +994,7 @@ const commands = {
     config.routes = config.routes.filter((r) => r !== route);
     await pushIngress(config);
     saveConfig(config);
+    await removeAccess(config, route);
     if (!flags['keep-dns'] && (await removeDns(route.hostname, tunnel, await zones(config)))) ok(`DNS ${route.hostname} removed`);
     ok(`Removed ${route.hostname}`);
   },
@@ -867,6 +1091,7 @@ const commands = {
     service?.stop();
     const zoneList = await zones(config);
     for (const route of config.routes) {
+      await removeAccess(config, route);
       if (await removeDns(route.hostname, tunnel, zoneList)) ok(`DNS ${route.hostname} removed`);
     }
     await api('DELETE', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/connections`).catch(() => {});
@@ -924,6 +1149,14 @@ ${c.bold('Manage routes')}
   cft rm <name>               Remove a route and its DNS record (--keep-dns to keep it)
   cft open <name>             Open a route in the browser
   cft config                  Edit ~/.cft/config.json in $EDITOR, then sync
+
+${c.bold('SSH')}
+  cft ssh-setup [name] [--email a,b] [--port 22]
+                              Publish this machine's SSH with a browser terminal and email
+                              sign-in (default name: ssh, default email: yours)
+  cft ssh-client <host> [--all] [--remove]
+                              On another computer: make plain \`ssh user@host\` work (no sign-in)
+  cft ssh <user@host>         Connect once without changing ~/.ssh/config
 
 ${c.bold('Run')}
   cft up | down | restart     Start/stop the tunnel in the background (starts at login)

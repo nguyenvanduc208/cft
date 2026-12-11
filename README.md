@@ -45,6 +45,9 @@ Your domain must already be on Cloudflare (its nameservers point to Cloudflare).
 | `cft edit <name> <port\|url>` | Point a route somewhere else |
 | `cft rm <name> [--keep-dns]` | Remove a route and its DNS record |
 | `cft ls` | List routes and whether each local service is listening |
+| `cft ssh-setup [name] [--email a,b] [--port 22]` | Publish this machine's SSH with a browser terminal and email sign-in |
+| `cft ssh-client <host> [--all] [--remove]` | On another computer: make plain `ssh user@host` work |
+| `cft ssh <user@host> [options]` | Connect once without changing `~/.ssh/config` |
 | `cft open <name>` | Open a route in the browser |
 | `cft config` | Edit `~/.cft/config.json` in `$EDITOR`, then sync |
 | `cft up` / `down` / `restart` | Start or stop the tunnel in the background (starts at login) |
@@ -59,8 +62,45 @@ Your domain must already be on Cloudflare (its nameservers point to Cloudflare).
 
 **Names**: `api` becomes `api.<default domain>`; a full hostname (`app.other-domain.com`) works for
 any active domain in the account.
-**Services**: a port (`3000`), `host:port` (`192.168.1.5:8080`) or a URL (`https://localhost:8443`,
+**Services**: a port (`3000`; `22` means SSH and `3389` RDP), `host:port` (`192.168.1.5:8080`) or a URL (`https://localhost:8443`,
 `ssh://localhost:22`, `tcp://localhost:5432`).
+
+## SSH from anywhere, including phones
+
+On the machine you want to reach:
+
+```bash
+cft ssh-setup            # → ssh.<domain>, only your email can sign in
+```
+
+1. It publishes `ssh://localhost:22` as `ssh.<domain>`.
+2. It protects it with Cloudflare Access: a one-time code is sent to the allowed emails (yours by
+   default, or `--email a@x.com,b@y.com`).
+3. It turns on Cloudflare's **browser-rendered SSH terminal**.
+
+Then:
+
+- **Phone or any browser**: open `https://ssh.<domain>`, enter the email code, then log in to SSH.
+  No app needed.
+- **Another computer** (once, no Cloudflare sign-in needed): `cft ssh-client ssh.<domain>`, then use
+  plain `ssh user@ssh.<domain>`. `scp`, `rsync` and VS Code Remote-SSH work too.
+- `--all` covers every name under the domain.
+- `cft ssh user@ssh.<domain>` connects once without editing any file.
+
+Requirements on the SSH machine:
+
+- **Remote Login** turned on: System Settings → General → Sharing.
+- **Zero Trust** enabled once on the account, free: open https://one.dash.cloudflare.com, pick a
+  team name and the Free plan.
+
+Prefer SSH keys and set `PasswordAuthentication no`; `ssh-setup` warns when passwords are still
+allowed.
+
+Why the client needs cloudflared:
+
+- Cloudflare only forwards HTTP(S) on a hostname. SSH carries no hostname, so Cloudflare cannot tell
+  which tunnel a raw connection is for.
+- `cloudflared access ssh` wraps SSH in HTTPS, and the browser terminal does the same.
 
 ## How it works
 
@@ -98,6 +138,8 @@ To move to a new machine: copy `~/.cft`, install cft, then run `cft sync && cft 
 | `dns.read`, `dns.write` | Create and remove the CNAME records |
 | `zone.read` | List your domains |
 | `account-settings.read`, `user-details.read` | Pick the account, show who is signed in |
+| `access.read`, `access.write` | SSH: Access app (browser terminal) and the email policy |
+| `access-acct.read`, `access-acct.write` | SSH: check Zero Trust, enable email one-time codes |
 | `offline_access` | Stay signed in (refresh token) |
 
 You can revoke access at any time in the dashboard: **My Profile → Access management → Authorized
@@ -119,7 +161,8 @@ The OAuth client ID is built into `cft` (`OAUTH.clientId`).
 
 ## Notes
 
-- Anyone with a URL can reach that service, exactly like ngrok. Only publish what you mean to share.
+- Anyone with a URL can reach that service, exactly like ngrok (`cft ssh-setup` routes are the
+  exception: they need the email sign-in). Only publish what you mean to share.
 - Cloudflare's free plan limits request bodies to 100 MB.
 - The tunnel only works while your computer is on and online.
 

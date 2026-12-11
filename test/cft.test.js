@@ -28,6 +28,10 @@ function fakeCloudflare() {
     configs: {},
     dns: [{ id: 'rec-existing', zone: 'zone1', type: 'A', name: 'taken.example.com', content: '1.2.3.4' }],
     revoked: [],
+    org: null, // Zero Trust organization; null until "enabled"
+    idps: [],
+    policies: {},
+    apps: {},
   };
   const issue = () => {
     const access = `at-${crypto.randomUUID()}`;
@@ -116,6 +120,33 @@ function fakeCloudflare() {
       state.configs[m[1]] = body.config;
       return ok({ config: body.config });
     }
+    // Zero Trust / Access
+    if (route === `GET /accounts/${ACCOUNT.id}/access/organizations`) {
+      return state.org ? ok(state.org) : fail(404, 'access.api.error.not_found');
+    }
+    if (route === `GET /accounts/${ACCOUNT.id}/access/identity_providers`) {
+      return ok(url.searchParams.get('page') === '1' ? state.idps : []);
+    }
+    if (route === `POST /accounts/${ACCOUNT.id}/access/identity_providers`) {
+      const idp = { id: crypto.randomUUID(), ...body };
+      state.idps.push(idp);
+      return ok(idp);
+    }
+    if ((m = route.match(/^(POST|PUT|DELETE) \/accounts\/acc1\/access\/(policies|apps)(?:\/([\w-]+))?$/))) {
+      const store = state[m[2]];
+      if (m[1] === 'POST') {
+        const item = { id: crypto.randomUUID(), ...body };
+        store[item.id] = item;
+        return ok(item);
+      }
+      if (!store[m[3]]) return fail(404, 'Not found');
+      if (m[1] === 'DELETE') {
+        delete store[m[3]];
+        return ok({ id: m[3] });
+      }
+      store[m[3]] = { id: m[3], ...body };
+      return ok(store[m[3]]);
+    }
     return fail(404, `Not faked: ${route}`);
   });
   return { server, state };
@@ -154,6 +185,8 @@ before(async () => {
     CFT_HOME: home,
     CFT_NO_BROWSER: '1',
     CFT_NO_SERVICE: '1',
+    CFT_CLOUDFLARED: '/usr/local/bin/cloudflared-fake',
+    CFT_SSH_CONFIG: path.join(home, 'ssh_config'),
     CFT_CLIENT_ID: 'test-client',
     CFT_CALLBACK_PORT: String(20000 + Math.floor(Math.random() * 20000)),
     CFT_API_BASE: `${base}/client/v4`,
@@ -332,6 +365,79 @@ test('sync rebuilds DNS and routes from ~/.cft', async () => {
   assert.equal(result.code, 0, result.stderr);
   assert.ok(fake.state.dns.some((r) => r.name === 'api.example.com'));
   assert.equal(ingress()[0].hostname, 'api.example.com');
+});
+
+test('port 22 is published as SSH', async () => {
+  const result = await run(['add', 'box', '22']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(ingress().some((r) => r.hostname === 'box.example.com' && r.service === 'ssh://localhost:22'));
+  assert.match(result.stdout, /cft ssh-setup box/);
+  assert.equal((await run(['rm', 'box'])).code, 0);
+});
+
+test('ssh-setup asks for Zero Trust when it is not enabled', async () => {
+  const result = await run(['ssh-setup']);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Zero Trust is not set up/);
+  assert.ok(!readConfig().routes.some((r) => r.hostname === 'ssh.example.com'));
+});
+
+test('ssh-setup publishes SSH with a browser terminal limited to your email', async () => {
+  fake.state.org = { name: 'test', auth_domain: 'test.cloudflareaccess.com' };
+  const result = await run(['ssh-setup']);
+  assert.equal(result.code, 0, result.stderr);
+
+  assert.ok(ingress().some((r) => r.hostname === 'ssh.example.com' && r.service === 'ssh://localhost:22'));
+  assert.equal(fake.state.idps.filter((idp) => idp.type === 'onetimepin').length, 1);
+  const [app] = Object.values(fake.state.apps);
+  assert.equal(app.type, 'ssh');
+  assert.equal(app.domain, 'ssh.example.com');
+  const policy = fake.state.policies[app.policies[0].id];
+  assert.equal(policy.decision, 'allow');
+  assert.deepEqual(policy.include, [{ email: { email: 'me@example.com' } }]);
+  assert.match(result.stdout, /https:\/\/ssh\.example\.com/);
+  assert.match(result.stdout, /cft ssh-client ssh\.example\.com/);
+
+  // Running it again with other emails updates the same app and policy.
+  const again = await run(['ssh-setup', '--email', 'a@x.com,B@y.com']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(Object.keys(fake.state.apps).length, 1);
+  assert.equal(Object.keys(fake.state.policies).length, 1);
+  assert.equal(fake.state.idps.length, 1);
+  assert.deepEqual(Object.values(fake.state.policies)[0].include, [
+    { email: { email: 'a@x.com' } },
+    { email: { email: 'b@y.com' } },
+  ]);
+});
+
+test('rm also deletes the Access app and policy', async () => {
+  const result = await run(['rm', 'ssh']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(Object.keys(fake.state.apps).length, 0);
+  assert.equal(Object.keys(fake.state.policies).length, 0);
+  assert.ok(!fake.state.dns.some((r) => r.name === 'ssh.example.com'));
+});
+
+test('ssh-client adds, updates and removes its block in ~/.ssh/config', async () => {
+  const file = env.CFT_SSH_CONFIG;
+  fs.writeFileSync(file, 'Host work\n  HostName 10.0.0.1\n');
+
+  assert.equal((await run(['ssh-client', 'ssh.example.com'])).code, 0);
+  assert.equal((await run(['ssh-client', 'ssh.example.com'])).code, 0); // no duplicate
+  let text = fs.readFileSync(file, 'utf8');
+  assert.equal(text.match(/# BEGIN cft ssh\.example\.com/g).length, 1);
+  assert.match(text, /Host ssh\.example\.com\n  ProxyCommand \/usr\/local\/bin\/cloudflared-fake access ssh --hostname %h/);
+  assert.ok(text.indexOf('# BEGIN cft') < text.indexOf('Host work'), 'cft block comes first');
+  assert.match(text, /Host work\n  HostName 10\.0\.0\.1/);
+
+  assert.equal((await run(['ssh-client', 'ssh.example.com', '--all'])).code, 0);
+  assert.match(fs.readFileSync(file, 'utf8'), /Host \*\.example\.com\n/);
+
+  assert.equal((await run(['ssh-client', 'ssh.example.com', '--remove'])).code, 0);
+  assert.equal((await run(['ssh-client', 'example.com', '--all', '--remove'])).code, 0);
+  text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /cft/);
+  assert.equal(text, 'Host work\n  HostName 10.0.0.1\n');
 });
 
 test('destroy deletes DNS records and the tunnel', async () => {
