@@ -97,7 +97,7 @@ To move to a new machine: copy `~/.cft`, install cft, then run `cft sync && cft 
 | `argotunnel.read`, `argotunnel.write` | Create the tunnel, update its routes, get its run token |
 | `dns.read`, `dns.write` | Create and remove the CNAME records |
 | `zone.read` | List your domains |
-| `account.read`, `user-details.read` | Pick the account, show who is signed in |
+| `account-settings.read`, `user-details.read` | Pick the account, show who is signed in |
 | `offline_access` | Stay signed in (refresh token) |
 
 You can revoke access at any time in the dashboard: **My Profile → Access management → Authorized
@@ -107,6 +107,7 @@ applications**, or with `cft logout`.
 
 The OAuth client ID is built into `cft` (`OAUTH.clientId`).
 
+- The built-in client is **private**, so only members of the account that owns it can sign in with it.
 - To use **your own** OAuth app, create one in **Manage Account → OAuth clients** with:
   - authorization code grant;
   - token authentication method `none` (PKCE);

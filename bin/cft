@@ -43,14 +43,15 @@ const OAUTH = {
   authorize: process.env.CFT_OAUTH_AUTHORIZE_URL || 'https://dash.cloudflare.com/oauth2/auth',
   token: process.env.CFT_OAUTH_TOKEN_URL || 'https://dash.cloudflare.com/oauth2/token',
   revoke: process.env.CFT_OAUTH_REVOKE_URL || 'https://dash.cloudflare.com/oauth2/revoke',
-  // Public OAuth client (PKCE, no secret). Override with CFT_CLIENT_ID or `cft login --client-id`.
-  clientId: '',
+  // OAuth client registered for cft (PKCE, no secret; the ID is not secret).
+  // Override with CFT_CLIENT_ID or `cft login --client-id`.
+  clientId: '68462763dea23fb7e00398330b307d39',
   // Must match a redirect URI registered on the OAuth client.
   callbackPort: Number(process.env.CFT_CALLBACK_PORT || 8976),
   callbackPath: '/oauth/callback',
   scopes: [
     'offline_access', // refresh token, so you stay signed in
-    'account.read',
+    'account-settings.read',
     'user-details.read',
     'zone.read',
     'dns.read',
