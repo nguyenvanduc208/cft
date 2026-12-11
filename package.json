@@ -1,0 +1,27 @@
+{
+  "name": "cft",
+  "version": "1.0.0",
+  "description": "ngrok-style tunnels on your own Cloudflare domain: cft add api 3000 → https://api.your-domain",
+  "license": "MIT",
+  "bin": {
+    "cft": "bin/cft"
+  },
+  "files": [
+    "bin/cft",
+    "install.sh"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": "github:nguyenvanduc208/cft",
+  "keywords": [
+    "cloudflare",
+    "tunnel",
+    "cloudflared",
+    "ngrok",
+    "localhost"
+  ]
+}

@@ -1,0 +1,934 @@
+#!/usr/bin/env node
+/**
+ * cft — ngrok-style tunnels on your own Cloudflare domain.
+ *
+ *   cft login                 sign in with Cloudflare in the browser (OAuth + PKCE)
+ *   cft add api 3000          https://api.<your-domain> → http://localhost:3000
+ *   cft ls | edit | rm | up | down | logs | sync | destroy
+ *
+ * One remotely-managed Cloudflare Tunnel serves every hostname. Routes are pushed to Cloudflare
+ * through the API, so adding or editing a route takes effect without restarting cloudflared.
+ * Everything cft knows lives in ~/.cft (override with CFT_HOME), so `cft sync` can rebuild the
+ * tunnel's routes and DNS records from it at any time.
+ *
+ * No dependencies: Node.js 20+ and cloudflared.
+ */
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+
+const VERSION = '1.0.0';
+
+// ---------------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------------
+
+const HOME = process.env.CFT_HOME || path.join(os.homedir(), '.cft');
+const FILES = {
+  config: path.join(HOME, 'config.json'),
+  credentials: path.join(HOME, 'credentials.json'),
+  tunnelToken: path.join(HOME, 'tunnel.token'),
+  log: path.join(HOME, 'cloudflared.log'),
+};
+
+const API_BASE = process.env.CFT_API_BASE || 'https://api.cloudflare.com/client/v4';
+const OAUTH = {
+  authorize: process.env.CFT_OAUTH_AUTHORIZE_URL || 'https://dash.cloudflare.com/oauth2/auth',
+  token: process.env.CFT_OAUTH_TOKEN_URL || 'https://dash.cloudflare.com/oauth2/token',
+  revoke: process.env.CFT_OAUTH_REVOKE_URL || 'https://dash.cloudflare.com/oauth2/revoke',
+  // Public OAuth client (PKCE, no secret). Override with CFT_CLIENT_ID or `cft login --client-id`.
+  clientId: '',
+  // Must match a redirect URI registered on the OAuth client.
+  callbackPort: Number(process.env.CFT_CALLBACK_PORT || 8976),
+  callbackPath: '/oauth/callback',
+  scopes: [
+    'offline_access', // refresh token, so you stay signed in
+    'account.read',
+    'user-details.read',
+    'zone.read',
+    'dns.read',
+    'dns.write',
+    'argotunnel.read',
+    'argotunnel.write',
+  ],
+};
+
+const SERVICE_LABEL = 'dev.cft.tunnel';
+const DNS_COMMENT = 'Managed by cft';
+
+// ---------------------------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------------------------
+
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+const paint = (code) => (text) => (useColor ? `\x1b[${code}m${text}\x1b[0m` : String(text));
+const c = { bold: paint(1), dim: paint(2), red: paint(31), green: paint(32), yellow: paint(33), cyan: paint(36) };
+
+class CftError extends Error {
+  constructor(message, hint) {
+    super(message);
+    this.hint = hint;
+  }
+}
+
+const log = (...args) => console.log(...args);
+const ok = (message) => log(`${c.green('✓')} ${message}`);
+const warn = (message) => log(`${c.yellow('!')} ${message}`);
+
+function table(rows) {
+  if (rows.length === 0) return;
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((row) => stripAnsi(row[i]).length)));
+  for (const row of rows) {
+    log(row.map((cell, i) => cell + ' '.repeat(widths[i] - stripAnsi(cell).length)).join('   ').trimEnd());
+  }
+}
+
+function stripAnsi(text) {
+  return String(text).replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local state (~/.cft)
+// ---------------------------------------------------------------------------------------------
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return fallback;
+    throw new CftError(`Cannot read ${file}: ${error.message}`, 'Fix or delete the file and try again.');
+  }
+}
+
+/** Writes a private file (0600) atomically, so a crash never leaves half a config behind. */
+function writePrivate(file, contents) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, contents, { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+const writeJson = (file, value) => writePrivate(file, `${JSON.stringify(value, null, 2)}\n`);
+
+/**
+ * config.json:
+ * {
+ *   "accountId": "…", "accountName": "…",
+ *   "domain": "example.com",                    default domain for short names ("api")
+ *   "tunnel": { "id": "…", "name": "cft-mac" },
+ *   "routes": [ { "hostname": "api.example.com", "service": "http://localhost:3000" } ]
+ * }
+ */
+function loadConfig() {
+  const config = readJson(FILES.config, {});
+  config.routes ??= [];
+  return config;
+}
+
+const saveConfig = (config) => writeJson(FILES.config, config);
+
+function requireTunnel(config) {
+  if (!config.tunnel?.id) throw new CftError('No tunnel set up yet.', 'Run: cft init');
+  return config.tunnel;
+}
+
+// ---------------------------------------------------------------------------------------------
+// OAuth (authorization code + PKCE, with a one-shot callback server on localhost)
+// ---------------------------------------------------------------------------------------------
+
+function clientId(override) {
+  const id = override || process.env.CFT_CLIENT_ID || readJson(FILES.credentials, {}).clientId || OAUTH.clientId;
+  if (!id) {
+    throw new CftError(
+      'No OAuth client ID configured.',
+      'Pass one with: cft login --client-id <id>   (see "OAuth client" in the README)',
+    );
+  }
+  return id;
+}
+
+const redirectUri = () => `http://localhost:${OAUTH.callbackPort}${OAUTH.callbackPath}`;
+const base64url = (buffer) => buffer.toString('base64url');
+
+async function login({ clientId: overrideId } = {}) {
+  const id = clientId(overrideId);
+  const verifier = base64url(crypto.randomBytes(48));
+  const challenge = base64url(crypto.createHash('sha256').update(verifier).digest());
+  const state = base64url(crypto.randomBytes(24));
+
+  const url = new URL(OAUTH.authorize);
+  url.search = new URLSearchParams({
+    response_type: 'code',
+    client_id: id,
+    redirect_uri: redirectUri(),
+    scope: OAUTH.scopes.join(' '),
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+  }).toString();
+
+  const code = await waitForCallback(state, () => {
+    log(`Opening your browser to sign in to Cloudflare…`);
+    log(c.dim(`If it does not open, visit:\n${url.href}\n`));
+    openInBrowser(url.href);
+  });
+
+  const tokens = await tokenRequest({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri(),
+    client_id: id,
+    code_verifier: verifier,
+  });
+  saveTokens(id, tokens);
+
+  const config = loadConfig();
+  await chooseAccount(config);
+  saveConfig(config);
+  ok(`Signed in to Cloudflare account ${c.bold(config.accountName)}.`);
+  if (!config.tunnel?.id) log(`Next: ${c.cyan('cft init')} to create your tunnel.`);
+}
+
+/** Serves the OAuth redirect once and resolves with the authorization code. */
+function waitForCallback(expectedState, onListening) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      server.close();
+      reject(new CftError('Timed out waiting for the browser sign-in (5 minutes).', 'Run cft login again.'));
+    }, 5 * 60 * 1000);
+
+    const finish = (res, status, title, body, result) => {
+      res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+      res.end(callbackPage(title, body));
+      clearTimeout(timeout);
+      server.close();
+      result();
+    };
+
+    const server = http.createServer((req, res) => {
+      const query = new URL(req.url, redirectUri()).searchParams;
+      if (!req.url.startsWith(OAUTH.callbackPath)) {
+        res.writeHead(404).end();
+        return;
+      }
+      if (query.get('error')) {
+        const reason = query.get('error_description') || query.get('error');
+        finish(res, 400, 'Sign-in cancelled', reason, () => reject(new CftError(`Sign-in failed: ${reason}`)));
+      } else if (query.get('state') !== expectedState) {
+        finish(res, 400, 'Sign-in failed', 'The response did not match this request.', () =>
+          reject(new CftError('OAuth state mismatch; sign-in aborted.', 'Run cft login again.')),
+        );
+      } else if (!query.get('code')) {
+        finish(res, 400, 'Sign-in failed', 'No authorization code was returned.', () =>
+          reject(new CftError('No authorization code returned.')),
+        );
+      } else {
+        finish(res, 200, 'Signed in to cft', 'You can close this tab and return to the terminal.', () =>
+          resolve(query.get('code')),
+        );
+      }
+    });
+
+    server.on('error', (error) => {
+      clearTimeout(timeout);
+      reject(
+        error.code === 'EADDRINUSE'
+          ? new CftError(
+              `Port ${OAUTH.callbackPort} is busy, so the sign-in callback cannot be received.`,
+              'Stop whatever uses it (lsof -i :' + OAUTH.callbackPort + ') and run cft login again.',
+            )
+          : error,
+      );
+    });
+    server.listen(OAUTH.callbackPort, '127.0.0.1', onListening);
+  });
+}
+
+function callbackPage(title, message) {
+  const escape = (text) => String(text).replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+  return `<!doctype html><meta charset="utf-8"><title>${escape(title)}</title>
+<style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;background:#f6f7f9;color:#1d1f23}
+main{background:#fff;padding:32px 40px;border-radius:12px;box-shadow:0 2px 12px #0001;text-align:center}</style>
+<main><h1>${escape(title)}</h1><p>${escape(message)}</p></main>`;
+}
+
+async function tokenRequest(params) {
+  const response = await fetch(OAUTH.token, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams(params),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.access_token) {
+    const reason = body.error_description || body.error || `HTTP ${response.status}`;
+    throw new CftError(`Cloudflare rejected the sign-in: ${reason}`, 'Run cft login again.');
+  }
+  return body;
+}
+
+function saveTokens(id, tokens, previous = {}) {
+  writeJson(FILES.credentials, {
+    clientId: id,
+    accessToken: tokens.access_token,
+    // Cloudflare may rotate the refresh token; keep the old one if a new one is not returned.
+    refreshToken: tokens.refresh_token || previous.refreshToken,
+    expiresAt: Date.now() + (Number(tokens.expires_in) || 3600) * 1000,
+    scope: tokens.scope || previous.scope || OAUTH.scopes.join(' '),
+  });
+}
+
+async function accessToken({ forceRefresh = false } = {}) {
+  const credentials = readJson(FILES.credentials, null);
+  if (!credentials?.accessToken) throw new CftError('Not signed in.', 'Run: cft login');
+  if (!forceRefresh && credentials.expiresAt - Date.now() > 60_000) return credentials.accessToken;
+  if (!credentials.refreshToken) throw new CftError('Your sign-in has expired.', 'Run: cft login');
+
+  const tokens = await tokenRequest({
+    grant_type: 'refresh_token',
+    refresh_token: credentials.refreshToken,
+    client_id: credentials.clientId,
+  }).catch(() => {
+    throw new CftError('Your sign-in has expired or was revoked.', 'Run: cft login');
+  });
+  saveTokens(credentials.clientId, tokens, credentials);
+  return tokens.access_token;
+}
+
+async function logout() {
+  const credentials = readJson(FILES.credentials, null);
+  if (!credentials) return ok('Already signed out.');
+  for (const token of [credentials.refreshToken, credentials.accessToken].filter(Boolean)) {
+    await fetch(OAUTH.revoke, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token, client_id: credentials.clientId }),
+    }).catch(() => {});
+  }
+  fs.rmSync(FILES.credentials, { force: true });
+  ok('Signed out and revoked the token. Your tunnel and routes are unchanged.');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloudflare API
+// ---------------------------------------------------------------------------------------------
+
+async function api(method, endpoint, body, { retried = false } = {}) {
+  const token = await accessToken({ forceRefresh: retried });
+  const response = await fetch(`${API_BASE}${endpoint}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 401 && !retried) return api(method, endpoint, body, { retried: true });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.success === false) {
+    const reason = (data.errors || []).map((e) => `${e.message}${e.code ? ` (${e.code})` : ''}`).join('; ');
+    const hint =
+      response.status === 403
+        ? 'The sign-in is missing a permission. Run cft login and approve every permission.'
+        : undefined;
+    throw new CftError(`Cloudflare API ${method} ${endpoint} failed: ${reason || `HTTP ${response.status}`}`, hint);
+  }
+  return data.result;
+}
+
+/** All pages of a list endpoint. */
+async function apiList(endpoint) {
+  const items = [];
+  for (let page = 1; ; page++) {
+    const separator = endpoint.includes('?') ? '&' : '?';
+    const result = await api('GET', `${endpoint}${separator}per_page=50&page=${page}`);
+    items.push(...result);
+    if (result.length < 50) return items;
+  }
+}
+
+async function chooseAccount(config) {
+  const accounts = await apiList('/accounts');
+  if (accounts.length === 0) throw new CftError('This sign-in has no Cloudflare account.');
+  const current = accounts.find((account) => account.id === config.accountId);
+  const account =
+    current ||
+    (accounts.length === 1 ? accounts[0] : await pick('Which Cloudflare account?', accounts, (a) => a.name));
+  config.accountId = account.id;
+  config.accountName = account.name;
+}
+
+async function zones(config) {
+  return apiList(`/zones?account.id=${config.accountId}&status=active`);
+}
+
+/** The zone a hostname belongs to (longest matching suffix), e.g. api.dev.example.com → example.com. */
+function zoneFor(hostname, zoneList) {
+  const match = zoneList
+    .filter((zone) => hostname === zone.name || hostname.endsWith(`.${zone.name}`))
+    .sort((a, b) => b.name.length - a.name.length)[0];
+  if (!match) {
+    throw new CftError(
+      `${hostname} is not in any active zone of this Cloudflare account.`,
+      `Your zones: ${zoneList.map((zone) => zone.name).join(', ') || 'none'}`,
+    );
+  }
+  return match;
+}
+
+const tunnelTarget = (tunnel) => `${tunnel.id}.cfargotunnel.com`;
+
+/** Points hostname at the tunnel. Refuses to replace an existing record unless force is set. */
+async function ensureDns(hostname, tunnel, zoneList, { force = false } = {}) {
+  const zone = zoneFor(hostname, zoneList);
+  const records = await api('GET', `/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`);
+  const record = { type: 'CNAME', name: hostname, content: tunnelTarget(tunnel), proxied: true, comment: DNS_COMMENT };
+
+  const ours = records.find((r) => r.type === 'CNAME' && r.content === record.content);
+  if (ours) return 'unchanged';
+  if (records.length > 0) {
+    if (!force) {
+      throw new CftError(
+        `${hostname} already has a DNS record (${records.map((r) => `${r.type} ${r.content}`).join(', ')}).`,
+        'Use --force to replace it with the tunnel, or pick another name.',
+      );
+    }
+    for (const existing of records) await api('DELETE', `/zones/${zone.id}/dns_records/${existing.id}`);
+  }
+  await api('POST', `/zones/${zone.id}/dns_records`, record);
+  return 'created';
+}
+
+/** Deletes hostname's DNS record, but only if it still points at this tunnel. */
+async function removeDns(hostname, tunnel, zoneList) {
+  const zone = zoneFor(hostname, zoneList);
+  const records = await api('GET', `/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`);
+  const ours = records.filter((r) => r.type === 'CNAME' && r.content === tunnelTarget(tunnel));
+  for (const record of ours) await api('DELETE', `/zones/${zone.id}/dns_records/${record.id}`);
+  return ours.length > 0;
+}
+
+/** Sends the route list to Cloudflare; a running cloudflared picks it up within seconds. */
+async function pushIngress(config) {
+  const tunnel = requireTunnel(config);
+  const ingress = [
+    ...config.routes.map((route) => ({ hostname: route.hostname, service: route.service })),
+    { service: 'http_status:404' },
+  ];
+  await api('PUT', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/configurations`, {
+    config: { ingress },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running cloudflared in the background (launchd on macOS, systemd --user on Linux)
+// ---------------------------------------------------------------------------------------------
+
+function cloudflaredPath() {
+  const found = spawnSync('sh', ['-c', 'command -v cloudflared'], { encoding: 'utf8' }).stdout.trim();
+  if (!found) {
+    throw new CftError(
+      'cloudflared is not installed.',
+      process.platform === 'darwin' ? 'Install it: brew install cloudflared' : 'See https://developers.cloudflare.com/tunnel/downloads/',
+    );
+  }
+  return found;
+}
+
+const runArgs = () => ['tunnel', '--no-autoupdate', 'run', '--token-file', FILES.tunnelToken];
+
+// CFT_NO_SERVICE=1 turns off the background service (used by the tests).
+const service = process.env.CFT_NO_SERVICE ? null : {
+  darwin: {
+    file: path.join(os.homedir(), 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`),
+    domain: () => `gui/${process.getuid()}`,
+    install() {
+      const args = [cloudflaredPath(), ...runArgs()];
+      const xml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      writePrivate(
+        this.file,
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${SERVICE_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+${args.map((arg) => `    <string>${xml(arg)}</string>`).join('\n')}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${xml(FILES.log)}</string>
+  <key>StandardErrorPath</key><string>${xml(FILES.log)}</string>
+</dict>
+</plist>
+`,
+      );
+      spawnSync('launchctl', ['bootout', this.domain(), this.file], { stdio: 'ignore' });
+      const result = spawnSync('launchctl', ['bootstrap', this.domain(), this.file], { encoding: 'utf8' });
+      if (result.status !== 0) throw new CftError(`launchctl could not start the tunnel: ${result.stderr.trim()}`);
+    },
+    stop() {
+      spawnSync('launchctl', ['bootout', this.domain(), this.file], { stdio: 'ignore' });
+      fs.rmSync(this.file, { force: true });
+    },
+    running() {
+      const result = spawnSync('launchctl', ['print', `${this.domain()}/${SERVICE_LABEL}`], { encoding: 'utf8' });
+      return result.status === 0 && /state = running/.test(result.stdout);
+    },
+    logs(follow) {
+      tailFile(FILES.log, follow);
+    },
+  },
+  linux: {
+    file: path.join(os.homedir(), '.config', 'systemd', 'user', 'cft.service'),
+    install() {
+      const quote = (arg) => (/\s/.test(arg) ? `"${arg}"` : arg);
+      writePrivate(
+        this.file,
+        `[Unit]
+Description=cft Cloudflare Tunnel
+After=network-online.target
+
+[Service]
+ExecStart=${[cloudflaredPath(), ...runArgs()].map(quote).join(' ')}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+`,
+      );
+      systemctl('daemon-reload');
+      systemctl('enable', '--now', 'cft.service');
+      systemctl('restart', 'cft.service');
+    },
+    stop() {
+      spawnSync('systemctl', ['--user', 'disable', '--now', 'cft.service'], { stdio: 'ignore' });
+      fs.rmSync(this.file, { force: true });
+      spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+    },
+    running() {
+      return spawnSync('systemctl', ['--user', 'is-active', '--quiet', 'cft.service']).status === 0;
+    },
+    logs(follow) {
+      spawnSync('journalctl', ['--user', '-u', 'cft.service', '-n', '100', ...(follow ? ['-f'] : [])], {
+        stdio: 'inherit',
+      });
+    },
+  },
+}[process.platform];
+
+function systemctl(...args) {
+  const result = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' });
+  if (result.status !== 0) throw new CftError(`systemctl ${args.join(' ')} failed: ${result.stderr.trim()}`);
+}
+
+function requireServiceSupport() {
+  if (!service) throw new CftError(`Running in the background is not supported on ${process.platform}.`, 'Run it yourself: cft run');
+  return service;
+}
+
+function tailFile(file, follow) {
+  if (!fs.existsSync(file)) return log(c.dim('No logs yet.'));
+  spawnSync('tail', ['-n', '100', ...(follow ? ['-f'] : []), file], { stdio: 'inherit' });
+}
+
+async function writeTunnelToken(config) {
+  const tunnel = requireTunnel(config);
+  const token = await api('GET', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/token`);
+  writePrivate(FILES.tunnelToken, `${token}\n`);
+}
+
+async function startService(config) {
+  if (!fs.existsSync(FILES.tunnelToken)) await writeTunnelToken(config);
+  requireServiceSupport().install();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prompts and small utilities
+// ---------------------------------------------------------------------------------------------
+
+function ask(question) {
+  if (!process.stdin.isTTY) throw new CftError(`Need an answer to "${question}" but there is no terminal.`);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => rl.question(question, (answer) => (rl.close(), resolve(answer.trim()))));
+}
+
+async function pick(question, items, label) {
+  log(question);
+  items.forEach((item, i) => log(`  ${c.cyan(i + 1)}. ${label(item)}`));
+  for (;;) {
+    const answer = Number(await ask(`Choose 1-${items.length}: `));
+    if (Number.isInteger(answer) && answer >= 1 && answer <= items.length) return items[answer - 1];
+  }
+}
+
+async function confirm(question) {
+  return /^y(es)?$/i.test(await ask(`${question} [y/N] `));
+}
+
+function openInBrowser(url) {
+  if (process.env.CFT_NO_BROWSER) return;
+  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  try {
+    spawn(command, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  } catch {
+    // The URL is printed as well, so a missing opener is not fatal.
+  }
+}
+
+/** "3000" → http://localhost:3000, "https://localhost:8443" stays as is. */
+function parseService(value) {
+  if (/^\d{1,5}$/.test(value)) return `http://localhost:${value}`;
+  if (/^[\w.-]+:\d{1,5}$/.test(value)) return `http://${value}`;
+  if (/^(https?|tcp|ssh|rdp|unix|unix\+tls|http_status):/.test(value)) return value;
+  throw new CftError(`"${value}" is not a port or service URL.`, 'Examples: 3000, 192.168.1.5:8080, https://localhost:8443');
+}
+
+/** "api" → api.<default domain>; a name with a dot is used as the full hostname. */
+function parseHostname(name, config) {
+  const hostname = name.toLowerCase().replace(/\.$/, '');
+  if (!/^[a-z0-9*]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(hostname)) {
+    throw new CftError(`"${name}" is not a valid hostname.`);
+  }
+  if (hostname.includes('.')) return hostname;
+  if (!config.domain) throw new CftError('No default domain set.', 'Run cft init, or give the full hostname (api.example.com).');
+  return `${hostname}.${config.domain}`;
+}
+
+function findRoute(config, name) {
+  const hostname = parseHostname(name, config);
+  const route = config.routes.find((r) => r.hostname === hostname);
+  if (!route) throw new CftError(`No route for ${hostname}.`, 'See your routes with: cft ls');
+  return route;
+}
+
+/** Whether something listens behind a localhost service, for the status column. */
+function localPortOpen(serviceUrl) {
+  let url;
+  try {
+    url = new URL(serviceUrl);
+  } catch {
+    return Promise.resolve(null);
+  }
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return Promise.resolve(null);
+  const port = Number(url.port) || (url.protocol === 'https:' ? 443 : 80);
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: url.hostname.replace(/[[\]]/g, ''), port, timeout: 400 });
+    const done = (result) => (socket.destroy(), resolve(result));
+    socket.on('connect', () => done(true)).on('error', () => done(false)).on('timeout', () => done(false));
+  });
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const [key, inline] = arg.slice(2).split('=', 2);
+      const takesValue = ['client-id', 'domain', 'name'].includes(key);
+      flags[key] = takesValue ? (inline ?? argv[++i]) : true;
+    } else if (/^-[a-z]$/.test(arg)) {
+      flags[{ f: 'follow', y: 'yes', h: 'help' }[arg[1]] || arg[1]] = true;
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+const commands = {
+  async login({ flags }) {
+    await login({ clientId: flags['client-id'] });
+  },
+
+  async logout() {
+    await logout();
+  },
+
+  async whoami() {
+    const config = loadConfig();
+    const user = await api('GET', '/user').catch(() => null);
+    if (user?.email) log(`User:    ${user.email}`);
+    log(`Account: ${config.accountName || c.dim('(none)')} ${c.dim(config.accountId || '')}`);
+    log(`Domain:  ${config.domain || c.dim('(none)')}`);
+    log(`Tunnel:  ${config.tunnel ? `${config.tunnel.name} ${c.dim(config.tunnel.id)}` : c.dim('(none)')}`);
+  },
+
+  /** Picks the default domain and creates (or adopts) this machine's tunnel. */
+  async init({ flags }) {
+    const config = loadConfig();
+    if (!config.accountId || flags.account) await chooseAccount(config);
+    const zoneList = await zones(config);
+    if (zoneList.length === 0) throw new CftError('This account has no active domains.', 'Add a domain to Cloudflare first.');
+
+    if (flags.domain) config.domain = zoneFor(String(flags.domain).toLowerCase(), zoneList).name;
+    else if (!config.domain || !zoneList.some((zone) => zone.name === config.domain)) {
+      config.domain =
+        zoneList.length === 1 ? zoneList[0].name : (await pick('Default domain for new tunnels?', zoneList, (z) => z.name)).name;
+    }
+
+    const name = flags.name || config.tunnel?.name || `cft-${os.hostname().split('.')[0].toLowerCase()}`;
+    const existing = await api('GET', `/accounts/${config.accountId}/cfd_tunnel?name=${encodeURIComponent(name)}&is_deleted=false`);
+    let tunnel = existing.find((t) => t.name === name);
+    if (tunnel) {
+      ok(`Using existing tunnel ${c.bold(name)}.`);
+    } else {
+      tunnel = await api('POST', `/accounts/${config.accountId}/cfd_tunnel`, {
+        name,
+        config_src: 'cloudflare',
+        tunnel_secret: crypto.randomBytes(32).toString('base64'),
+      });
+      ok(`Created tunnel ${c.bold(name)}.`);
+    }
+    config.tunnel = { id: tunnel.id, name: tunnel.name };
+    saveConfig(config);
+    await writeTunnelToken(config);
+    await pushIngress(config);
+    ok(`Default domain: ${c.bold(config.domain)}`);
+    log(`Next: ${c.cyan('cft add <name> <port>')}, e.g. ${c.cyan('cft add api 3000')}`);
+  },
+
+  async add({ positional, flags }) {
+    const [name, target] = positional;
+    if (!name || !target) throw new CftError('Usage: cft add <name> <port|url> [--force]');
+    const config = loadConfig();
+    const tunnel = requireTunnel(config);
+    const hostname = parseHostname(name, config);
+    const serviceUrl = parseService(target);
+    if (config.routes.some((r) => r.hostname === hostname)) {
+      throw new CftError(`${hostname} already exists.`, `Change it with: cft edit ${name} ${target}`);
+    }
+
+    const dns = await ensureDns(hostname, tunnel, await zones(config), { force: Boolean(flags.force) });
+    config.routes.push({ hostname, service: serviceUrl });
+    await pushIngress(config);
+    saveConfig(config);
+    if (dns === 'created') ok(`DNS ${hostname} → tunnel`);
+    if (service && !service.running()) await startService(config);
+    ok(`${c.bold(`https://${hostname}`)} → ${serviceUrl}`);
+    if ((await localPortOpen(serviceUrl)) === false) warn(`Nothing is listening on ${serviceUrl} yet.`);
+  },
+
+  async edit({ positional }) {
+    const [name, target] = positional;
+    if (!name || !target) throw new CftError('Usage: cft edit <name> <port|url>');
+    const config = loadConfig();
+    const route = findRoute(config, name);
+    route.service = parseService(target);
+    await pushIngress(config);
+    saveConfig(config);
+    ok(`${c.bold(`https://${route.hostname}`)} → ${route.service}`);
+  },
+
+  async rm({ positional, flags }) {
+    const [name] = positional;
+    if (!name) throw new CftError('Usage: cft rm <name> [--keep-dns]');
+    const config = loadConfig();
+    const tunnel = requireTunnel(config);
+    const route = findRoute(config, name);
+    config.routes = config.routes.filter((r) => r !== route);
+    await pushIngress(config);
+    saveConfig(config);
+    if (!flags['keep-dns'] && (await removeDns(route.hostname, tunnel, await zones(config)))) ok(`DNS ${route.hostname} removed`);
+    ok(`Removed ${route.hostname}`);
+  },
+
+  async ls() {
+    const config = loadConfig();
+    if (config.routes.length === 0) return log(c.dim('No routes yet. Add one: cft add api 3000'));
+    const rows = [[c.bold('URL'), c.bold('SERVICE'), c.bold('LOCAL')]];
+    for (const route of config.routes) {
+      const open = await localPortOpen(route.service);
+      rows.push([`https://${route.hostname}`, route.service, open === null ? c.dim('-') : open ? c.green('up') : c.red('down')]);
+    }
+    table(rows);
+    const running = service?.running();
+    log(c.dim(`\nTunnel ${config.tunnel?.name ?? '-'}: ${running ? 'running' : 'stopped (cft up)'}`));
+  },
+
+  async status() {
+    const config = loadConfig();
+    const tunnel = requireTunnel(config);
+    const info = await api('GET', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}`);
+    log(`Tunnel:      ${tunnel.name} ${c.dim(tunnel.id)}`);
+    log(`Background:  ${service?.running() ? c.green('running') : c.yellow('stopped')}`);
+    log(`Cloudflare:  ${info.status === 'healthy' ? c.green(info.status) : c.yellow(info.status)} (${(info.connections || []).length} connections)`);
+    log(`Routes:      ${config.routes.length}`);
+  },
+
+  /** Pushes routes and DNS from ~/.cft to Cloudflare again, e.g. on a new machine or after manual edits. */
+  async sync({ flags }) {
+    const config = loadConfig();
+    const tunnel = requireTunnel(config);
+    const zoneList = await zones(config);
+    for (const route of config.routes) {
+      const result = await ensureDns(route.hostname, tunnel, zoneList, { force: Boolean(flags.force) });
+      if (result === 'created') ok(`DNS ${route.hostname} → tunnel`);
+    }
+    await pushIngress(config);
+    await writeTunnelToken(config);
+    ok(`Synced ${config.routes.length} route(s) to Cloudflare.`);
+  },
+
+  async up() {
+    const config = loadConfig();
+    requireTunnel(config);
+    await pushIngress(config);
+    await startService(config);
+    ok('Tunnel running in the background (starts again when you log in).');
+  },
+
+  async down() {
+    requireServiceSupport().stop();
+    ok('Tunnel stopped. Your routes are kept; start again with: cft up');
+  },
+
+  async restart() {
+    await commands.down();
+    await commands.up();
+  },
+
+  /** Runs cloudflared in the foreground (no background service). */
+  async run() {
+    const config = loadConfig();
+    requireTunnel(config);
+    await pushIngress(config);
+    if (!fs.existsSync(FILES.tunnelToken)) await writeTunnelToken(config);
+    const child = spawn(cloudflaredPath(), runArgs(), { stdio: 'inherit' });
+    await new Promise((resolve) => child.on('exit', resolve));
+  },
+
+  async logs({ flags }) {
+    requireServiceSupport().logs(Boolean(flags.follow));
+  },
+
+  async open({ positional }) {
+    const route = findRoute(loadConfig(), positional[0] ?? '');
+    openInBrowser(`https://${route.hostname}`);
+  },
+
+  /** Opens ~/.cft/config.json in $EDITOR, then syncs the result. */
+  async config() {
+    const before = fs.existsSync(FILES.config) ? fs.readFileSync(FILES.config, 'utf8') : '';
+    const editor = process.env.VISUAL || process.env.EDITOR || 'vi';
+    spawnSync('sh', ['-c', `${editor} "$0"`, FILES.config], { stdio: 'inherit' });
+    if (fs.readFileSync(FILES.config, 'utf8') === before) return log(c.dim('No changes.'));
+    loadConfig();
+    await commands.sync({ flags: {} });
+  },
+
+  /** Removes every route's DNS record and deletes the tunnel. The sign-in is kept. */
+  async destroy({ flags }) {
+    const config = loadConfig();
+    const tunnel = requireTunnel(config);
+    if (!flags.yes && !(await confirm(`Delete tunnel ${tunnel.name} and the DNS records of ${config.routes.length} route(s)?`))) return;
+    service?.stop();
+    const zoneList = await zones(config);
+    for (const route of config.routes) {
+      if (await removeDns(route.hostname, tunnel, zoneList)) ok(`DNS ${route.hostname} removed`);
+    }
+    await api('DELETE', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/connections`).catch(() => {});
+    await api('DELETE', `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}`);
+    delete config.tunnel;
+    config.routes = [];
+    saveConfig(config);
+    fs.rmSync(FILES.tunnelToken, { force: true });
+    ok(`Deleted tunnel ${tunnel.name}.`);
+  },
+
+  async doctor() {
+    const checks = [];
+    const check = (label, pass, fix) => checks.push([pass ? c.green('ok') : c.red('fix'), label, pass ? '' : c.dim(fix)]);
+    const [major] = process.versions.node.split('.').map(Number);
+    check(`Node.js ${process.versions.node}`, major >= 20, 'Install Node.js 20 or newer');
+    let cloudflared = '';
+    try {
+      cloudflared = execFileSync(cloudflaredPath(), ['--version'], { encoding: 'utf8' }).trim();
+    } catch {}
+    check(cloudflared || 'cloudflared', Boolean(cloudflared), 'brew install cloudflared');
+    const credentials = readJson(FILES.credentials, null);
+    check('Signed in', Boolean(credentials?.accessToken), 'cft login');
+    const config = loadConfig();
+    check('Tunnel set up', Boolean(config.tunnel?.id), 'cft init');
+    check('Tunnel token on disk', fs.existsSync(FILES.tunnelToken), 'cft sync');
+    check('Running in background', Boolean(service?.running()), 'cft up');
+    table(checks);
+  },
+
+  version() {
+    log(`cft ${VERSION}`);
+  },
+
+  update() {
+    const script = 'curl -fsSL https://raw.githubusercontent.com/nguyenvanduc208/cft/main/install.sh | bash';
+    spawnSync('sh', ['-c', script], { stdio: 'inherit' });
+  },
+
+  help() {
+    log(`${c.bold('cft')} — tunnels to your own Cloudflare domain, like ngrok.
+
+${c.bold('Get started')}
+  cft login                   Sign in with Cloudflare in your browser
+  cft init [--domain d]       Create this machine's tunnel and pick the default domain
+  cft add <name> <port|url>   Publish a local service: cft add api 3000 → https://api.<domain>
+
+${c.bold('Manage routes')}
+  cft ls                      List routes and whether the local service is up
+  cft edit <name> <port|url>  Point a route at another port or URL
+  cft rm <name>               Remove a route and its DNS record (--keep-dns to keep it)
+  cft open <name>             Open a route in the browser
+  cft config                  Edit ~/.cft/config.json in $EDITOR, then sync
+
+${c.bold('Run')}
+  cft up | down | restart     Start/stop the tunnel in the background (starts at login)
+  cft run                     Run the tunnel in the foreground instead
+  cft status                  Tunnel health as Cloudflare sees it
+  cft logs [-f]               Show cloudflared logs
+
+${c.bold('Maintenance')}
+  cft sync [--force]          Re-create DNS records and routes from ~/.cft (new machine, manual edits)
+  cft whoami | doctor         Account and setup checks
+  cft destroy                 Delete the tunnel and its DNS records
+  cft logout                  Revoke the sign-in
+  cft update | version
+
+Names without a dot use the default domain; a full hostname (api.other.com) works for any of
+your domains. Services: a port (3000), host:port (192.168.1.5:8080) or URL (https://localhost:8443).
+State lives in ${HOME}.`);
+  },
+};
+
+const aliases = { list: 'ls', remove: 'rm', delete: 'rm', start: 'up', stop: 'down', '--version': 'version', '-v': 'version' };
+
+async function main() {
+  const [name = 'help', ...rest] = process.argv.slice(2);
+  const command = commands[aliases[name] || name];
+  const args = parseArgs(rest);
+  if (!command || args.flags.help) return commands.help();
+  await command(args);
+}
+
+main().catch((error) => {
+  if (error instanceof CftError) {
+    console.error(`${c.red('✗')} ${error.message}`);
+    if (error.hint) console.error(`  ${c.dim(error.hint)}`);
+  } else {
+    console.error(c.red(error.stack || error));
+  }
+  process.exitCode = 1;
+});
